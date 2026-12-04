@@ -72,7 +72,7 @@ jobs:
                     | map(capture("^v?(?<major>0|[1-9][0-9]*)[.](?<minor>[0-9]+)([.][0-9]+)*([-+][0-9A-Za-z.+-]+)?$"))
                     | length == 2 and .[0].major == .[1].major and
                       (.[0].major != "0" or .[0].minor == .[1].minor);
-                  ($branch | startswith("dependabot/docker/")) as $docker
+                  ($branch | test("^dependabot[-_/]docker")) as $docker
                   | .[0]["updated-dependencies"] | type == "array" and length > 0 and
                     (all(.[]; ."update-type" == "version-update:semver-patch" or
                       (($docker | not) and ."update-type" == "version-update:semver-minor" and
