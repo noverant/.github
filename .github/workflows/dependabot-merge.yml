@@ -1,0 +1,135 @@
+name: Merge Dependabot Updates
+
+on:
+  workflow_call:
+    inputs:
+      deploy_workflow:
+        description: 'Workflow to dispatch after merging'
+        type: string
+        default: ''
+
+jobs:
+  merge:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+      checks: read
+      statuses: read
+    steps:
+      - name: Merge eligible Dependabot PR
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          DEPLOY_WORKFLOW: ${{ inputs.deploy_workflow }}
+        run: |
+          repo="repos/$GITHUB_REPOSITORY"
+          prs=$(gh api --paginate --slurp --method GET "$repo/pulls" \
+            -f state=open -f base="$DEFAULT_BRANCH" -f per_page=100)
+          pr=$(jq -r --arg sha "$HEAD_SHA" --arg repo "$GITHUB_REPOSITORY" '
+            [ .[][] | select(.head.sha == $sha and .head.repo.full_name == $repo
+                            and .user.login == "dependabot[bot]") ]
+            | if length == 1 then .[0].number else empty end
+          ' <<< "$prs")
+          if [[ -z "$pr" ]]; then
+            echo "No unique open Dependabot PR for $HEAD_SHA on $DEFAULT_BRANCH."
+            exit 0
+          fi
+
+          review() {
+            echo "::notice::PR #$pr requires human review. $1"
+            exit 0
+          }
+
+          commit_count=$(gh api "$repo/pulls/$pr" --jq .commits)
+          commits=$(gh api --paginate --slurp "$repo/pulls/$pr/commits?per_page=100")
+          if ! jq -e --arg sha "$HEAD_SHA" --argjson count "$commit_count" '
+            add | length == $count and .[-1].sha == $sha and
+            all(.[]; .author.login == "dependabot[bot]" and
+                     .committer.login == "web-flow" and
+                     .commit.verification.verified == true)
+          ' <<< "$commits" > /dev/null; then
+            review "Could not verify every commit as signed and authored by Dependabot."
+          fi
+
+          branch=$(gh api "$repo/pulls/$pr" --jq .head.ref)
+          minor_or_patch() {
+            # Dependabot appends a YAML document before the Git trailers.
+            jq -er 'split("\n---\n") | select(length == 2) | .[1] | split("\n...\n")[0]' <<< "$1" \
+              | yq -o=json '.' \
+              | jq -es --argjson message "$1" --arg branch "$branch" '
+                  def title_update:
+                    $message | split("\n")[0] | capture(" from (?<old>[^ ]+) to (?<new>[^ ]+)")
+                    | [.old, .new]
+                    | map(capture("^v?(?<major>0|[1-9][0-9]*)[.](?<minor>[0-9]+)([.][0-9]+)*([-+][0-9A-Za-z.+-]+)?$"))
+                    | length == 2 and .[0].major == .[1].major and
+                      (.[0].major != "0" or .[0].minor == .[1].minor);
+                  ($branch | test("^dependabot[-_/]docker")) as $docker
+                  | .[0]["updated-dependencies"] | type == "array" and length > 0 and
+                    (all(.[]; ."update-type" == "version-update:semver-patch" or
+                      (($docker | not) and ."update-type" == "version-update:semver-minor" and
+                       (."dependency-version" | tostring | test("^v?[1-9][0-9]*([.]|$)")))) or
+                     # Single-dependency security updates may only have versions in the title.
+                     (length == 1 and .[0]."update-type" == null and ($docker | not) and title_update))' > /dev/null
+          }
+
+          messages=$(jq -c '.[][] | .commit.message' <<< "$commits")
+          while IFS= read -r message; do
+            if ! minor_or_patch "$message"; then
+              review "Only patch updates and eligible minor updates merge automatically."
+            fi
+          done <<< "$messages"
+
+          for (( poll = 0; ; poll++ )); do
+            checks=$(gh api --paginate --slurp "$repo/commits/$HEAD_SHA/check-runs?filter=latest&per_page=100")
+            statuses=$(gh api --paginate --slurp "$repo/commits/$HEAD_SHA/status?per_page=100")
+            check_state=$(printf '%s\n' "$checks" "$statuses" | jq -rs '
+              [ .[0][].check_runs[] |
+                if .status != "completed" then "pending"
+                elif .conclusion | IN("success", "skipped", "neutral") then "success"
+                else "failure" end
+              ] + [ .[1][].statuses[].state ]
+              | if any(.[]; . != "success" and . != "pending") then "failure"
+                elif any(.[]; . == "pending") then "pending"
+                else "success" end')
+            case "$check_state" in
+              success) break ;;
+              failure)
+                echo "PR #$pr has failing checks or statuses."
+                exit 0 ;;
+            esac
+            if (( poll == 20 )); then
+              echo "::error::PR #$pr still has pending checks or statuses after 10 minutes. Re-run this job once they finish."
+              exit 1
+            fi
+            sleep 30
+          done
+
+          # Another update merging at the same moment makes this fail, and nothing would retry it.
+          merge() { gh pr merge "$pr" --repo "$GITHUB_REPOSITORY" --squash --match-head-commit "$HEAD_SHA"; }
+          merge || { sleep 20; merge; } || { sleep 40; merge; }
+          if [[ -n "$DEPLOY_WORKFLOW" ]]; then
+            merged=$(gh api "$repo/pulls/$pr" --jq .merged)
+            if [[ "$merged" == true ]]; then
+              for attempt in 1 2 3; do
+                if gh workflow run --repo "$GITHUB_REPOSITORY" --ref "$DEFAULT_BRANCH" -- "$DEPLOY_WORKFLOW"; then
+                  exit 0
+                fi
+                if (( attempt < 3 )); then
+                  sleep 10
+                fi
+              done
+              echo "::error::PR #$pr merged but was not deployed. Run workflow '$DEPLOY_WORKFLOW' manually on '$DEFAULT_BRANCH'."
+              exit 1
+            else
+              echo "::notice::PR #$pr has not merged. No deploy was dispatched."
+            fi
+          fi
